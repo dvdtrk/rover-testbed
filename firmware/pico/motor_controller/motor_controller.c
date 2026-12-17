@@ -58,7 +58,7 @@
 #define ACS712_ZERO_VOLTS 	2.5f    // ACS712 output voltage at 0A
 #define ADC_REF_VOLTAGE 	3.3f    // Pico ADC reference voltage
 #define ADC_RESOLUTION 		4095.0f // 12-bit ADC max value
-#define VOLTAGE_DIVIDER 	0.48f  // voltage divider ratio: 20k/(10k+20k) = 0.667
+#define VOLTAGE_DIVIDER 	0.667f  // voltage divider ratio: 20k/(10k+20k) = 0.667
 					// changed to 0.48 because measured 1.2V at GP26
 #define PWM_MAX_COUNT 		12500   // PWM wrap: 125MHz / 12500 = 10kHz
 #define CMD_TIMEOUT_MS 		500     // watchdog: stop motors after 500ms silence
@@ -157,22 +157,26 @@ void adc_setup() {
 	adc_select_input(0);    // ADC0 = GP26
 }
 
+static float zero_pin_volts = 0.0f;
+
+static float adc_avg_volts(void){
+	uint32_t sum = 0;
+	for (int i = 0; i < 256; i++){
+		sum += adc_read();
+		busy_wait_us(20);
+	}
+	return (sum/256.0f / ADC_RESOLUTION) * ADC_REF_VOLTAGE;
+}
+
+void calibrate_current_zero(void){ //motors must be stopped
+	sleep_ms(300);
+	zero_pin_volts = adc_avg_volts();
+}
+
+
 // Current reading -----------------------------------------------------------------
 float read_current() {
-	// Read raw 12-bit ADC value (0-4095)
-	uint16_t raw = adc_read();
-
-	// Convert to voltage at Pico ADC pin (after voltage divider)
-	float adc_voltage = (raw / ADC_RESOLUTION) * ADC_REF_VOLTAGE;
-
-	// Scale back up through voltage divider to get ACS712 output voltage
-	float acs712_voltage = adc_voltage / VOLTAGE_DIVIDER;
-
-	// Convert ACS712 voltage to current
-	// ACS712 outputs 2.5V at 0A, swings +/-66mV per amp
-	float current = (acs712_voltage - ACS712_ZERO_VOLTS) / ACS712_SENSITIVITY;
-
-	return current;
+	return (adc_avg_volts() - zero_pin_volts) / (ACS712_SENSITIVITY * VOLTAGE_DIVIDER);
 }
 
 // Overcurrent check ---------------------------------------------------------------
@@ -398,6 +402,7 @@ int main() {
     	// Initialize hardware peripherals (shared by both modes)
     	pwm_setup();
     	adc_setup();
+	calibrate_current_zero();
     	encoder_setup();
     	stop_motor();
 

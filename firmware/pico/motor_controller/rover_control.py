@@ -58,7 +58,7 @@ RESEND_INTERVAL_S = 0.15
 # commands so "logical forward" drives both wheels the same real-world direction.
 #
 # If pressing 'w' spins in a circle instead of driving straight, flip this value.
-INVERT_RIGHT = True
+INVERT_RIGHT = False
 
 
 def send_direction(ser, invert, want_forward):
