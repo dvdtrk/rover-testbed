@@ -44,24 +44,28 @@
 #endif
 
 // Pin definitions ----------------------------------------------------------------
-#define PWM_PIN 	2 // GP2 -> MDD20A PWM (motor speed)
-#define DIR_PIN 	3 // GP3 -> MDD20A DIR (motor direction)
-#define ENC_A_FRONT 	4 // GP4 -> front encoder channel A
-#define ENC_B_FRONT 	5 // GP5 -> front encoder channel B
-#define ENC_A_REAR 	6 // GP6 -> rear encoder channel A
-#define ENC_B_REAR 	7 // GP7 -> rear encoder channel B
-#define ACS712_PIN 	26 // GP26 -> ACS712 current sensor output (ADC0)
+#define PWM_PIN     2 // GP2 -> MDD20A PWM (motor speed)
+#define DIR_PIN     3 // GP3 -> MDD20A DIR (motor direction)
+#define ENC_A_FRONT 4 // GP4 -> front encoder channel A
+#define ENC_B_FRONT 5 // GP5 -> front encoder channel B
+#define ENC_A_REAR  6 // GP6 -> rear encoder channel A
+#define ENC_B_REAR  7 // GP7 -> rear encoder channel B
+#define ACS712_PIN  26 // GP26 -> ACS712 current sensor output (ADC0)
 
 // Motor parameters ---------------------------------------------------------------
-#define MAX_CURRENT_AMPS 	6.0f    // software overcurrent threshold (amps)
-#define ACS712_SENSITIVITY 	0.066f  // 66mV/A sensitivity for 30A variant
-#define ACS712_ZERO_VOLTS 	2.5f    // ACS712 output voltage at 0A
-#define ADC_REF_VOLTAGE 	3.3f    // Pico ADC reference voltage
-#define ADC_RESOLUTION 		4095.0f // 12-bit ADC max value
-#define VOLTAGE_DIVIDER 	0.667f  // voltage divider ratio: 20k/(10k+20k) = 0.667
+#define MAX_CURRENT_AMPS   6.0f    // software overcurrent threshold (amps)
+#define ACS712_SENSITIVITY 0.066f  // 66mV/A sensitivity for 30A variant
+#define ACS712_ZERO_VOLTS  2.5f    // ACS712 output voltage at 0A
+#define ADC_REF_VOLTAGE    3.3f    // Pico ADC reference voltage
+#define ADC_RESOLUTION 	   4095.0f // 12-bit ADC max value
+#define VOLTAGE_DIVIDER    0.667f  // voltage divider ratio: 20k/(10k+20k) = 0.667
 					// changed to 0.48 because measured 1.2V at GP26
-#define PWM_MAX_COUNT 		12500   // PWM wrap: 125MHz / 12500 = 10kHz
-#define CMD_TIMEOUT_MS 		500     // watchdog: stop motors after 500ms silence
+#define PWM_MAX_COUNT 	12500   // PWM wrap: 125MHz / 12500 = 10kHz
+#define CMD_TIMEOUT_MS 	500     // watchdog: stop motors after 500ms silence
+
+#define IDLE_REZERO_MS  1500 //motor idle time before zero tracking starts
+#define REZERO_MAX_AMPS 1.5f //ignore bigger readings like wheel being pushed
+#define REZERO_GAIN	0.2f //fraction of the error corrected per update
 
 // Mode selection ----------------------------------------------------------------
 //#define USE_MICROROS //Comment out to use byte protocal instead of micro-ros
@@ -179,6 +183,12 @@ float read_current() {
 	return (adc_avg_volts() - zero_pin_volts) / (ACS712_SENSITIVITY * VOLTAGE_DIVIDER);
 }
 
+void track_zero(float amps){
+	if (amps < REZERO_MAX_AMPS && amps > -REZERO_MAX_AMPS) {
+		zero_pin_volts += REZERO_GAIN * amps * ACS712_SENSITIVITY * VOLTAGE_DIVIDER;
+	}
+}
+
 // Overcurrent check ---------------------------------------------------------------
 // Returns true if overcurrent detected, false if safe
 // NOTE: also updates current_msg for publishing
@@ -196,34 +206,22 @@ bool check_overcurrent() {
 }
 
 // Encoder interrupts --------------------------------------------------------------
-// Quadrature decoding: read both channels on every edge to determine direction
-// Critical section prevents count corruption if both IRQs fire simultaneously
-void encoder_front_callback(uint gpio, uint32_t events) {
-	bool a = gpio_get(ENC_A_FRONT);
-	bool b = gpio_get(ENC_B_FRONT);
-
-	uint32_t irq_state = save_and_disable_interrupts();
-	if (gpio == ENC_A_FRONT) {
-		// Rising A + B low = forward, Rising A + B high = reverse
-		encoder_count_front += (events & GPIO_IRQ_EDGE_RISE) ? (b ? -1 : 1) : (b ? 1 : -1);
-	} else {
-		// Rising B + A high = forward, Rising B + A low = reverse
-		encoder_count_front += (events & GPIO_IRQ_EDGE_RISE) ? (a ? 1 : -1) : (a ? -1 : 1);
+// Quadrature deocoding: read both channels on every edge to determine direction
+static void encoder_irq(uint gpio, uint32_t events){ //interrupt request
+	bool rise = events & GPIO_IRQ_EDGE_RISE;
+	if (gpio == ENC_A_FRONT){
+		bool b = gpio_get(ENC_B_FRONT);
+		encoder_count_front += rise ? (b ? -1 : 1) : (b ? 1 : -1);
+	}else if (gpio == ENC_B_FRONT){
+		bool a = gpio_get(ENC_A_FRONT);
+		encoder_count_front += rise ? (a ? 1 : -1) : (a ? -1 : 1);
+	}else if (gpio == ENC_A_REAR){
+		bool b = gpio_get(ENC_B_REAR);
+		encoder_count_rear += rise ? (b ? -1 : 1) : (b ? 1 : -1);
+        }else if (gpio == ENC_B_REAR){
+		bool a = gpio_get(ENC_A_REAR);
+		encoder_count_rear += rise ? (a ? 1 : -1) : (a ? -1 : 1);
 	}
-	restore_interrupts(irq_state);
-}
-
-void encoder_rear_callback(uint gpio, uint32_t events) {
-	bool a = gpio_get(ENC_A_REAR);
-	bool b = gpio_get(ENC_B_REAR);
-
-	uint32_t irq_state = save_and_disable_interrupts();
-	if (gpio == ENC_A_REAR) {
-		encoder_count_rear += (events & GPIO_IRQ_EDGE_RISE) ? (b ? -1 : 1) : (b ? 1 : -1);
-	} else {
-		encoder_count_rear += (events & GPIO_IRQ_EDGE_RISE) ? (a ? 1 : -1) : (a ? -1 : 1);
-	}
-	restore_interrupts(irq_state);
 }
 
 // Encoder setup ---------------------------------------------------------------------
@@ -235,16 +233,11 @@ void encoder_setup() {
 	gpio_init(ENC_A_REAR);  gpio_set_dir(ENC_A_REAR,  GPIO_IN); gpio_pull_up(ENC_A_REAR);
 	gpio_init(ENC_B_REAR);  gpio_set_dir(ENC_B_REAR,  GPIO_IN); gpio_pull_up(ENC_B_REAR);
 
-	// Register interrupts on both edges for full quadrature resolution
-	// 4 edges per cycle = maximum encoder resolution
-	gpio_set_irq_enabled_with_callback(ENC_A_FRONT,
-		GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, &encoder_front_callback);
-	gpio_set_irq_enabled_with_callback(ENC_B_FRONT,
-		GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, &encoder_front_callback);
-	gpio_set_irq_enabled_with_callback(ENC_A_REAR,
-		GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, &encoder_rear_callback);
-	gpio_set_irq_enabled_with_callback(ENC_B_REAR,
-		GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, &encoder_rear_callback);
+	uint32_t edges = GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL;
+	gpio_set_irq_enabled_with_callback(ENC_A_FRONT, edges, true, &encoder_irq);
+	gpio_set_irq_enabled(ENC_B_FRONT, edges, true);
+	gpio_set_irq_enabled(ENC_A_REAR,  edges, true);
+	gpio_set_irq_enabled(ENC_B_REAR,  edges, true);
 }
 
 // Fault clear callback ----------------------------------------------------------------
@@ -449,6 +442,7 @@ int main() {
     	// python3 rover_control.py
 
     	stdio_init_all();
+	gpio_pull_up(1); // GP1 (UART RX from pi) hold it high when Pi is off
     	sleep_ms(500);
     	printf("Simple byte protocol mode starting\n");
 
@@ -456,6 +450,7 @@ int main() {
 
     	uint32_t last_telemetry_ms = 0;
     	uint32_t last_cmd_ms = to_ms_since_boot(get_absolute_time());
+	uint32_t last_drive_ms = 0; // last time a drive command arrived
 
     	while (true) {
         	int c = getchar_timeout_us(0);  // non-blocking check every loop
@@ -464,10 +459,12 @@ int main() {
             		set_motor(0.5f);
             		gpio_put(PICO_DEFAULT_LED_PIN, 1);
             		last_cmd_ms = to_ms_since_boot(get_absolute_time());
+			last_drive_ms = last_cmd_ms;
         	} else if (c == CMD_BACKWARD) {
             		set_motor(-0.5f);
             		gpio_put(PICO_DEFAULT_LED_PIN, 1);
             		last_cmd_ms = to_ms_since_boot(get_absolute_time());
+			last_drive_ms = last_cmd_ms;
         	} else if (c == CMD_STOP) {
             		stop_motor();
             		gpio_put(PICO_DEFAULT_LED_PIN, 0);
@@ -484,8 +481,10 @@ int main() {
         	// Telemetry every 500ms
         	if (now - last_telemetry_ms >= 500) {
             		last_telemetry_ms = now;
+			float amps = read_current();
+			if (now - last_drive_ms > IDLE_REZERO_MS) track_zero(amps);
             		printf("Current: %.2f A | EncFront: %d EncRear: %d\n",
-                	read_current(), encoder_count_front, encoder_count_rear);
+                	amps, encoder_count_front, encoder_count_rear);
         	}
 
         	sleep_ms(10);
