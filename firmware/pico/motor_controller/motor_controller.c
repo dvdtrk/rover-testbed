@@ -18,6 +18,8 @@
 
 #include <rmw_microros/rmw_microros.h>
 
+#include "motor_logic.h"
+
 // Side selection -----------------------------------------------------------------
 // Build-time selectable via CMake: -DMOTOR_SIDE=LEFT or -DMOTOR_SIDE=RIGHT
 // Falls back to LEFT_SIDE if not defined by the build system.
@@ -53,19 +55,28 @@
 #define ACS712_PIN  26 // GP26 -> ACS712 current sensor output (ADC0)
 
 // Motor parameters ---------------------------------------------------------------
-#define MAX_CURRENT_AMPS   6.0f    // software overcurrent threshold (amps)
-#define ACS712_SENSITIVITY 0.066f  // 66mV/A sensitivity for 30A variant
-#define ACS712_ZERO_VOLTS  2.5f    // ACS712 output voltage at 0A
-#define ADC_REF_VOLTAGE    3.3f    // Pico ADC reference voltage
+#define MAX_CURRENT_AMPS   6.0f // software overcurrent threshold (amps)
+#define ACS712_SENSITIVITY 0.066f // 66mV/A sensitivity for 30A variant
+#define ACS712_ZERO_VOLTS  2.5f // ACS712 output voltage at 0A
+#define ADC_REF_VOLTAGE    3.3f // Pico ADC reference voltage
 #define ADC_RESOLUTION 	   4095.0f // 12-bit ADC max value
-#define VOLTAGE_DIVIDER    0.667f  // voltage divider ratio: 20k/(10k+20k) = 0.667
-					// changed to 0.48 because measured 1.2V at GP26
-#define PWM_MAX_COUNT 	12500   // PWM wrap: 125MHz / 12500 = 10kHz
-#define CMD_TIMEOUT_MS 	500     // watchdog: stop motors after 500ms silence
+#define VOLTAGE_DIVIDER    0.667f // voltage divider ratio: 20k/(10k+20k) = 0.667
+				// changed to 0.48 because measured 1.2V at GP26
+#define PWM_MAX_COUNT 	12500 // PWM wrap: 125MHz / 12500 = 10kHz
+#define CMD_TIMEOUT_MS 	500 // watchdog: stop motors after 500ms silence
 
 #define IDLE_REZERO_MS  1500 //motor idle time before zero tracking starts
 #define REZERO_MAX_AMPS 1.5f //ignore bigger readings like wheel being pushed
 #define REZERO_GAIN	0.2f //fraction of the error corrected per update
+
+// Byte protocol settings ---------------------------------------------------------
+#define ACCEPT_SIMPLE_COMMANDS 1 // 1 = single bytes will still be accepted (0x01 0x02 0x03) but stays at 50% duty cycle
+#define RAMP_PER_SEC           3.0f // largest duty cycle change per second
+#define TRIP_AMPS              4.0f
+#define TRIP_HOLD_MS           500 // how long current must stay above TRIP_AMPS
+#define CURRENT_FILTER         0.3f //weight of each new current sample in filtered valuee
+#define TELEMETRY_MS           50 // 20hz
+#define RX_BURST_MAX           32 //most buyes handled per main loop pass
 
 // Mode selection ----------------------------------------------------------------
 //#define USE_MICROROS //Comment out to use byte protocal instead of micro-ros
@@ -77,7 +88,7 @@ volatile int32_t encoder_count_front = 0;
 volatile int32_t encoder_count_rear  = 0;
 
 // Safety state -------------------------------------------------------------------
-// NOTE: last_cmd_time starts at 0 intentionally
+// last_cmd_time starts at 0 intentionally
 // Motor stays stopped until first cmd_vel proves Pi 5 is alive
 volatile uint32_t last_cmd_time     = 0;
 volatile bool     overcurrent_fault = false;
@@ -98,8 +109,8 @@ std_msgs__msg__Int32       encoder_rear_msg;
 std_msgs__msg__Int32       fault_msg;
 
 // Error handling macros -----------------------------------------------------------
-// RCCHECK: fatal error — return false and stop setup
-// RCSOFTCHECK: non-fatal — log and continue (used for publishers in main loop)
+// RCCHECK: fatal error, return false and stop setup
+// RCSOFTCHECK: non-fatal, log and continue (used for publishers in main loop)
 #define RCCHECK(fn)     { rcl_ret_t temp_rc = fn; if (temp_rc != RCL_RET_OK) { return false; } }
 #define RCSOFTCHECK(fn) { rcl_ret_t temp_rc = fn; if (temp_rc != RCL_RET_OK) {} }
 
@@ -132,7 +143,7 @@ void set_motor(float speed) {
 	if (speed < -1.0f) speed = -1.0f;
 
 #ifdef RIGHT_SIDE
-	speed = -speed;  // right side motor is mounted mirrored, invert to match left
+	speed = -speed; // right side motor is mounted mirrored, invert to match left
 #endif
 
 	// Set direction pin based on sign of speed
@@ -158,29 +169,35 @@ void stop_motor() {
 void adc_setup() {
 	adc_init();
 	adc_gpio_init(ACS712_PIN);
-	adc_select_input(0);    // ADC0 = GP26
+	adc_select_input(0); // ADC0 = GP26
 }
 
 static float zero_pin_volts = 0.0f;
 
-static float adc_avg_volts(void){
+static float adc_avg_volts(int samples){
 	uint32_t sum = 0;
-	for (int i = 0; i < 256; i++){
+	for (int i = 0; i < samples; i++){
 		sum += adc_read();
 		busy_wait_us(20);
 	}
-	return (sum/256.0f / ADC_RESOLUTION) * ADC_REF_VOLTAGE;
+	return (sum/(float)samples / ADC_RESOLUTION) * ADC_REF_VOLTAGE;
 }
 
 void calibrate_current_zero(void){ //motors must be stopped
 	sleep_ms(300);
-	zero_pin_volts = adc_avg_volts();
+	zero_pin_volts = adc_avg_volts(256);
 }
 
 
 // Current reading -----------------------------------------------------------------
+// 256 samples, about 5 ms (slower)
+
 float read_current() {
-	return (adc_avg_volts() - zero_pin_volts) / (ACS712_SENSITIVITY * VOLTAGE_DIVIDER);
+	return (adc_avg_volts(256) - zero_pin_volts) / (ACS712_SENSITIVITY * VOLTAGE_DIVIDER);
+}
+
+float read_current_quick() {
+	return (adc_avg_volts(64) - zero_pin_volts) / (ACS712_SENSITIVITY * VOLTAGE_DIVIDER);
 }
 
 void track_zero(float amps){
@@ -190,15 +207,15 @@ void track_zero(float amps){
 }
 
 // Overcurrent check ---------------------------------------------------------------
-// Returns true if overcurrent detected, false if safe
-// NOTE: also updates current_msg for publishing
+// Returns true if overcurrent detected, false if safe.
+// Also updates current_msg for publishing
 bool check_overcurrent() {
 	float current    = read_current();
 	current_msg.data = current;
 
 	if (current > MAX_CURRENT_AMPS || current < -MAX_CURRENT_AMPS) {
 		stop_motor();
-		overcurrent_fault = true;   // latch fault — requires explicit clear
+		overcurrent_fault = true;   // latch fault, requires explicit clear
 		fault_msg.data    = 1;
 		return true;
 	}
@@ -206,7 +223,7 @@ bool check_overcurrent() {
 }
 
 // Encoder interrupts --------------------------------------------------------------
-// Quadrature deocoding: read both channels on every edge to determine direction
+// Quadrature deocoding, read both channels on every edge to determine direction
 static void encoder_irq(uint gpio, uint32_t events){ //interrupt request
 	bool rise = events & GPIO_IRQ_EDGE_RISE;
 	if (gpio == ENC_A_FRONT){
@@ -242,7 +259,7 @@ void encoder_setup() {
 
 // Fault clear callback ----------------------------------------------------------------
 // Pi 5 publishes 1 to motor_fault_clear_left/right to attempt fault recovery
-// Only clears if current is actually safe — prevents clearing during active fault
+// Only clears if current is actually safe, prevents clearing during active fault
 void fault_clear_callback(const void * msgin) {
 	const std_msgs__msg__Int32 * msg = (const std_msgs__msg__Int32 *)msgin;
 
@@ -259,10 +276,9 @@ void fault_clear_callback(const void * msgin) {
 // cmd_vel callback ---------------------------------------------------------------------
 // Called by micro-ROS executor when velocity command received from Pi 5
 void cmd_vel_callback(const void * msgin) {
-	const geometry_msgs__msg__Twist * msg =
-		(const geometry_msgs__msg__Twist *)msgin;
+	const geometry_msgs__msg__Twist * msg = (const geometry_msgs__msg__Twist *)msgin;
 
-	// Update watchdog timestamp — proves Pi 5 is alive
+	// Update watchdog timestamp, proves Pi 5 is alive
 	last_cmd_time = to_ms_since_boot(get_absolute_time());
 
 	// Ignore velocity commands while fault is latched
@@ -272,7 +288,7 @@ void cmd_vel_callback(const void * msgin) {
 	float speed = (float)msg->linear.x;
 
 	// Check current before acting on command
-	// NOTE: check_overcurrent() also runs in main loop — this is intentional
+	// check_overcurrent() also runs in main loop, this is intentional
 	// The callback check prevents acting on stale commands during a fault
 	if (!check_overcurrent()) {
 		set_motor(speed);
@@ -291,38 +307,32 @@ bool microros_setup() {
 
 	// Subscribers -------------------------------------------------------------------
 	// cmd_vel: velocity commands from Pi 5 navigation stack
-	RCCHECK(rclc_subscription_init_default(
-		&cmd_vel_sub, &node,
+	RCCHECK(rclc_subscription_init_default(&cmd_vel_sub, &node,
 		ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
 		TOPIC_CMD_VEL));
 
 	// motor_fault_clear: Pi 5 sends 1 to attempt fault recovery
-	RCCHECK(rclc_subscription_init_default(
-		&fault_clear_sub, &node,
+	RCCHECK(rclc_subscription_init_default(&fault_clear_sub, &node,
 		ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
 		TOPIC_FAULT_CLEAR));
 
 	// Publishers --------------------------------------------------------------------
 	// motor_current: ACS712 reading in amps
-	RCCHECK(rclc_publisher_init_default(
-		&current_pub, &node,
+	RCCHECK(rclc_publisher_init_default(&current_pub, &node,
 		ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
 		TOPIC_CURRENT));
 
 	// encoder_front/rear: accumulated tick counts since boot
-	RCCHECK(rclc_publisher_init_default(
-		&encoder_front_pub, &node,
+	RCCHECK(rclc_publisher_init_default(&encoder_front_pub, &node,
 		ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
 		TOPIC_ENCODER_FRONT));
 
-	RCCHECK(rclc_publisher_init_default(
-		&encoder_rear_pub, &node,
+	RCCHECK(rclc_publisher_init_default(&encoder_rear_pub, &node,
 		ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
 		TOPIC_ENCODER_REAR));
 
 	// motor_fault: 1 = overcurrent fault latched, 0 = normal
-	RCCHECK(rclc_publisher_init_default(
-		&fault_pub, &node,
+	RCCHECK(rclc_publisher_init_default(&fault_pub, &node,
 		ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
 		TOPIC_FAULT));
 
@@ -332,12 +342,18 @@ bool microros_setup() {
 	RCCHECK(rclc_executor_init(&executor, &support.context, 2, &allocator));
 
 	RCCHECK(rclc_executor_add_subscription(
-		&executor, &cmd_vel_sub, &cmd_vel_msg,
-		&cmd_vel_callback, ON_NEW_DATA));
+		&executor,
+		&cmd_vel_sub,
+		&cmd_vel_msg,
+		&cmd_vel_callback,
+		ON_NEW_DATA));
 
 	RCCHECK(rclc_executor_add_subscription(
-		&executor, &fault_clear_sub, &fault_clear_msg,
-		&fault_clear_callback, ON_NEW_DATA));
+		&executor,
+		&fault_clear_sub,
+		&fault_clear_msg,
+		&fault_clear_callback,
+		ON_NEW_DATA));
 
 	// Initialize fault message to 0 (no fault)
 	fault_msg.data = 0;
@@ -354,7 +370,7 @@ bool microros_setup() {
 		}
 
 		// Periodic overcurrent check between commands
-		// NOTE: also runs inside cmd_vel_callback — both are intentional
+		// Also runs inside cmd_vel_callback, both are intentional
 		check_overcurrent();
 
 		// Publish current sensor reading
@@ -369,19 +385,13 @@ bool microros_setup() {
 		// Publish fault state (0 = normal, 1 = overcurrent latched)
 		RCSOFTCHECK(rcl_publish(&fault_pub, &fault_msg, NULL));
 
-		sleep_ms(10);   // 100Hz main loop
+		sleep_ms(10); // 100Hz main loop
 	}
 
 	return true;
 }
 
-
-#define CMD_FORWARD  0x01
-#define CMD_BACKWARD 0x02
-#define CMD_STOP     0x03
-
-
-// Main ------------------------------------------------------------------------------
+// MAIN ------------------------------------------------------------------------------
 int main() {
 	// Boot confirmation: 3 quick blinks = firmware is running
     	gpio_init(PICO_DEFAULT_LED_PIN);
@@ -401,8 +411,8 @@ int main() {
 
 #ifdef USE_MICROROS
     	// micro-ROS mode -------------------------------------------------------
-    	// NOTE: stdio_init_all() intentionally omitted
-    	// It would claim UART0 (GP0/GP1) conflicting with micro-ROS transport
+    	// stdio_init_all() intentionally omitted b/c it would claim UART0 (GP0/GP1) 
+	// conflicting with micro-ROS transport
 
     	// Configure micro-ROS to use Pico UART transport (GP0/GP1)
     	rmw_uros_set_custom_transport(
@@ -415,7 +425,7 @@ int main() {
     	);
 
     	// Wait for micro-ROS agent to come online
-    	// Pico will sit here patiently until Pi 5 agent is running
+    	// Pico will sit here until Pi 5 agent is running
     	while (rmw_uros_ping_agent(1000, 5) != RMW_RET_OK) {
         	sleep_ms(100);
     	}
@@ -426,19 +436,23 @@ int main() {
         	gpio_put(PICO_DEFAULT_LED_PIN, 0); sleep_ms(150);
     	}
 
-    	// Enter micro-ROS main loop — never returns
+    	// Enter micro-ROS main loop, never returns
     	microros_setup();
 
 #else
-	// Simple byte protocol mode --------------------------------------------
-	// Control via UART bytes: 0x01=forward, 0x02=backward, 0x03=stop
+	// Byte protocol mode --------------------------------------------
+	// Commands arrive over UART as 3-byte packets:
+	//	0x80,
+	//	speed (-100 to 100 percent duty cycle)
+	//	checksum
+
 	// Monitor with: sudo minicom -D /dev/ttyAMA2 -b 115200
 	// Or control with: python3 rover_control.py
 
     	// for a single motor side, run:
     	// sudo minicom -D /dev/ttyAMA2 -b 115200
 
-    	// or run for complete directional motor control (both sides):
+    	// or run without ROS for complete directional motor control (both sides):
     	// python3 rover_control.py
 
     	stdio_init_all();
@@ -448,43 +462,71 @@ int main() {
 
     	gpio_put(PICO_DEFAULT_LED_PIN, 0);
 
-    	uint32_t last_telemetry_ms = 0;
-    	uint32_t last_cmd_ms = to_ms_since_boot(get_absolute_time());
-	uint32_t last_drive_ms = 0; // last time a drive command arrived
+	rx_parser_t rx = { RX_IDLE, 0, 0 };
+	overcurrent_t oc;
+	oc_init(&oc);
+
+	float target_duty = 0.0f; //what the last command asked for (-1 to +1)
+	float duty = 0.0f; //what the motor is actually at
+
+	uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    	uint32_t last_telemetry_ms = now;
+    	uint32_t last_cmd_ms = now;
+	uint32_t last_drive_ms = 0; // last time the motor was commanded or moving
+	uint32_t last_ramp_ms = now;
 
     	while (true) {
-        	int c = getchar_timeout_us(0);  // non-blocking check every loop
+		now = to_ms_since_boot(get_absolute_time());
 
-        	if (c == CMD_FORWARD) {
-            		set_motor(0.5f);
-            		gpio_put(PICO_DEFAULT_LED_PIN, 1);
-            		last_cmd_ms = to_ms_since_boot(get_absolute_time());
-			last_drive_ms = last_cmd_ms;
-        	} else if (c == CMD_BACKWARD) {
-            		set_motor(-0.5f);
-            		gpio_put(PICO_DEFAULT_LED_PIN, 1);
-            		last_cmd_ms = to_ms_since_boot(get_absolute_time());
-			last_drive_ms = last_cmd_ms;
-        	} else if (c == CMD_STOP) {
-            		stop_motor();
-            		gpio_put(PICO_DEFAULT_LED_PIN, 0);
-            		last_cmd_ms = to_ms_since_boot(get_absolute_time());
+        	int c;
+		int handled = 0;
+		while (handled < RX_BURST_MAX && (c = getchar_timeout_us(0)) != PICO_ERROR_TIMEOUT){
+			handled++;
+			float cmd;
+			if (rx_feed(&rx, (uint8_t)c, now, ACCEPT_SIMPLE_COMMANDS !=0, &cmd)){
+				last_cmd_ms = now;
+				if (cmd == 0.0f){
+					target_duty = 0.0f;
+					oc_clear(&oc, TRIP_AMPS);
+				}else if (!oc.tripped){
+					target_duty = cmd;
+				}
+			}
+		}
+
+        	if (now - last_cmd_ms > CMD_TIMEOUT_MS) { //watchdog, no command within window = stop
+            		target_duty = 0.0f;
         	}
 
-        	// Watchdog: auto-stop if no command refresh within window
-        	uint32_t now = to_ms_since_boot(get_absolute_time());
-        	if (now - last_cmd_ms > CMD_TIMEOUT_MS) {
-            		stop_motor();
-            		gpio_put(PICO_DEFAULT_LED_PIN, 0);
-        	}
+		// Overcurrent protection -------------------------------------------------------
+		float amps = read_current_quick();
+		if (oc_update(&oc, amps, now, TRIP_AMPS, TRIP_HOLD_MS, CURRENT_FILTER)){
+			target_duty = 0.0f;
+			duty = 0.0f;
+			stop_motor();
+		}
 
-        	// Telemetry every 500ms
-        	if (now - last_telemetry_ms >= 500) {
+		// Ramp up/down --------------------------------------------------------------
+		uint32_t dt_ms = now -last_ramp_ms;
+		last_ramp_ms = now;
+		if (!oc.tripped){
+			duty = ramp_toward(duty, target_duty, RAMP_PER_SEC * dt_ms / 1000.0f);
+			set_motor(duty);
+		}
+		if (duty != 0.0f || target_duty != 0.0f) last_drive_ms=now;
+		gpio_put(PICO_DEFAULT_LED_PIN, duty != 0.0f);
+
+        	// Telemetry read by ROS motor bridge ------------------------------------------
+        	if (now - last_telemetry_ms >= TELEMETRY_MS) {
             		last_telemetry_ms = now;
-			float amps = read_current();
 			if (now - last_drive_ms > IDLE_REZERO_MS) track_zero(amps);
-            		printf("Current: %.2f A | EncFront: %d EncRear: %d\n",
-                	amps, encoder_count_front, encoder_count_rear);
+            		printf("Current: %.2f A | EncFront: %d EncRear: %d | Fault: %d | Duty: %d\n",
+				oc.filt,
+				(int)encoder_count_front,
+				(int)encoder_count_rear,
+				oc.tripped ? 1 : 0,
+				(int)lroundf(duty * 100.0f));
         	}
 
         	sleep_ms(10);
